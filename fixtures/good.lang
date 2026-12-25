@@ -1,0 +1,36 @@
+-- good.lang: small programs for runner_test.lang, one entry for each behavior.
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def out : Bytes -> Script Unit := fun (b : Bytes) => scriptBind (Result StdioErr Unit) Unit (writeStdout b) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+def errOut : Bytes -> Script Unit := fun (b : Bytes) => scriptBind (Result StdioErr Unit) Unit (writeStderr b) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+def after : Script Unit -> Script Unit -> Script Unit := fun (a b : Script Unit) => scriptBind Unit Unit a (fun (_ : Unit) => b)
+
+def leave : ExitCode -> Script Unit -> Script ExitCode := fun (code : ExitCode) (s : Script Unit) => scriptBind Unit ExitCode s (fun (_ : Unit) => scriptPure ExitCode code)
+
+def done : Script Unit -> Script ExitCode := leave (exitCodeOf 0)
+
+def doubled : Nat -> Bytes -> Bytes := fun (times : Nat) (b : Bytes) => fold (fun (acc : Bytes) => bytesConcat acc acc) b times
+
+def outOf : ProcResult -> Bytes := fun (r : ProcResult) => fold (fun (_ : Nat) (o _ : Bytes) => o) (fun (_ : Nat) (_ _ : Bytes) => b"signal") (fun (_ : FsErr) => b"not started") (fun (_ _ : Bytes) => b"time limit") b"over" r
+
+def child : List Bytes -> Script Unit := fun (command : List Bytes) => option (out b"bad command") (fun (sp : CmdSpec) => scriptBind ProcResult Unit (procRun sp b"") (fun (r : ProcResult) => out (outOf r))) (cmdSpec command (durationOf 20000000000) 4096 4096)
+
+def main : Entry := entryOf 0 0 (done (out b"hello\n")) onInt
+
+def three : Entry := entryOf 0 0 (leave (exitCodeOf 3) (after (out b"out\n") (errOut b"err"))) onInt
+
+def showArgs : Entry := entryOf 0 0 (scriptBind (List Bytes) ExitCode argv (fun (args : List Bytes) => done (out (fold (fun (a acc : Bytes) => bytesConcat b"[" (bytesConcat a (bytesConcat b"]\n" acc))) b"" args)))) onInt
+
+def echo : Entry := entryOf 65536 0 (scriptBind (Capped StdioErr Bytes) ExitCode (readStdin 65536) (fun (r : Capped StdioErr Bytes) => done (out (fold (fun (b : Bytes) => b) b"over" (fun (_ : StdioErr) => b"error") r)))) onInt
+
+-- 8192 bytes a, then 8192 bytes b.
+def long : Entry := entryOf 0 0 (done (out (bytesConcat (doubled 13 b"a") (doubled 13 b"b")))) onInt
+
+-- 8 MiB, over the runner's cap of 4 MiB.
+def tooMuch : Entry := entryOf 0 0 (done (out (doubled 23 b"a"))) onInt
+
+def where : Entry := entryOf 8192 0 (done (child (cons b"/bin/pwd" nil))) onInt
+
+def slow : Entry := entryOf 8192 0 (done (after (out b"start\n") (after (child (cons b"/bin/sleep" (cons b"8" nil))) (out b"end\n")))) onInt

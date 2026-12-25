@@ -1,0 +1,48 @@
+-- probe.lang: prints what its process may do, so that a run through Bash and a run through the tool can be compared.
+-- langc run probe.lang main. It prints the names of the environment variables, never their values.
+def EnvName : Type 0 := Text
+
+def insertName : EnvName -> List EnvName -> List EnvName := fun (x : EnvName) (xs : List EnvName) => (fun (r : Prod Bool (List EnvName)) => boolIf (first r) (second r) (cons x (second r))) (fold (fun (y : EnvName) (acc : Prod Bool (List EnvName)) => boolIf (first acc) (pair true (cons y (second acc))) (boolIf (bytesLt (textToBytes y) (textToBytes x)) (pair true (cons y (cons x (second acc)))) (pair false (cons y (second acc))))) (pair false nil) xs)
+
+def nameOf : Text -> EnvName := fun (t : Text) => option "" (fun (n : Text) => n) (listGet (textSplit "=" t) 0)
+
+def namesOf : Text -> List EnvName := fun (t : Text) => fold insertName nil (map nameOf (filter (fun (s : Text) => boolNot (textEq s "")) (textSplit "\u{0}" t)))
+
+def fact : Text -> Text -> Text := fun (name value : Text) => "{name}: {value}\n"
+
+def faultText : FsErr -> Text := fun (e : FsErr) => fold "not found" "no permission" "a part of the path is not a folder" "it is a folder" "it exists" "the folder is not empty" "no space is left" "cross device" "the path is too long" "an input or output error" "the command is too long" (fun (n : Nat) => "system error {intToText (natToInt n)}") e
+
+-- What a command printed, or why it printed nothing.
+def printed : (Nat -> Text -> Text) -> ProcResult -> Text := fun (read : Nat -> Text -> Text) (r : ProcResult) => fold (fun (code : Nat) (out _ : Bytes) => read code (option "not UTF-8" (fun (t : Text) => t) (bytesToText out))) (fun (_ : Nat) (_ _ : Bytes) => "stopped by a signal") (fun (e : FsErr) => "not started, {faultText e}") (fun (_ _ : Bytes) => "time limit") "too much output" r
+
+def answerOf : ProcResult -> Text := printed (fun (code : Nat) (_ : Text) => boolIf (intEq (natToInt code) 0) "yes" "no")
+
+def put : Text -> Script Unit := fun (t : Text) => scriptBind (Result StdioErr Unit) Unit (writeStdout (textToBytes t)) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+def tell : Text -> List Bytes -> (ProcResult -> Text) -> Script Unit := fun (name : Text) (command : List Bytes) (read : ProcResult -> Text) => option (put (fact name "bad command")) (fun (sp : CmdSpec) => scriptBind ProcResult Unit (procRun sp b"") (fun (r : ProcResult) => put (fact name (read r)))) (cmdSpec command (durationOf 5000000000) 262144 4096)
+
+-- test -w only asks. The probe writes nothing.
+def tellWrite : Text -> Script Unit := fun (folder : Text) => tell "can write {folder}" (cons b"/bin/test" (cons b"-w" (cons (textToBytes folder) nil))) answerOf
+
+def folders : List Text := cons "." (cons "/Users/oobi/Documents/langc-tool" (cons "/Users/oobi" (cons "/Users/oobi/.claude" (cons "/Users/oobi/.claude/plugins" nil))))
+
+def cwdText : ProcResult -> Text := printed (fun (_ : Nat) (out : Text) => textTrim out)
+
+def envText : ProcResult -> Text := printed (fun (_ : Nat) (out : Text) => textJoin " " (namesOf out))
+
+def tellAll : Script Unit := scriptBind Unit Unit (tell "working directory" (cons b"/bin/pwd" nil) cwdText) (fun (_ : Unit) => scriptBind Unit Unit (tell "environment names" (cons b"/usr/bin/env" (cons b"-0" nil)) envText) (fun (_ : Unit) => fold (fun (folder : Text) (rest : Script Unit) => scriptBind Unit Unit (tellWrite folder) (fun (_ : Unit) => rest)) (scriptPure Unit unit) folders))
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def main : Entry := entryOf 1048576 0 (scriptBind Unit ExitCode tellAll (fun (_ : Unit) => scriptPure ExitCode (exitCodeOf 0))) onInt
+
+-- Laws.
+def lawNames : Path (List EnvName) (namesOf "HOME=/x\u{0}B=2\u{0}A=1=2\nC=3\u{0}") (cons "A" (cons "B" (cons "HOME" nil))) := refl
+
+def faults : List FsErr := cons fsNotFound (cons (fsOther 99) nil)
+
+def lawFault : Path (List Text) (map faultText faults) (cons "not found" (cons "system error 99" nil)) := refl
+
+def lawFact : Path Text (fact "a" "b") "a: b\n" := refl
+
+def lawAnswer : Path (List Text) (map answerOf (cons (procExited 0 b"" b"") (cons (procExited 1 b"" b"") (cons (procSpawnFailed fsNotFound) nil)))) (cons "yes" (cons "no" (cons "not started, not found" nil))) := refl

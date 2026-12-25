@@ -1,0 +1,201 @@
+-- runner.lang: all logic of the langc tools check and run.
+-- Stdin: one JSON object, {"tool":"check" or "run","input":{...}}. Stdout: the whole tool result.
+-- Exit 0: a report on a program that the runner tried to start. Exit 2: the request is refused.
+-- Types. A program cannot declare a family (rule R1, REFUSE_DATA), so each type is an alias over Prod, Sum and the core carriers.
+def FieldName : Type 0 := Text
+
+def Need : Type 0 := Text
+
+def Refusal : Type 0 := Sum JsonErr (Prod FieldName Need)
+
+def EntryName : Type 0 := Text
+
+def CheckRequest : Type 0 := FsPath
+
+-- Program, entry, args, stdin, time limit.
+def RunRequest : Type 0 := Prod FsPath (Prod EntryName (Prod (List Bytes) (Prod Bytes Duration)))
+
+def Request : Type 0 := Sum CheckRequest RunRequest
+
+def langc : Bytes := b"/Users/oobi/.local/bin/langc"
+
+def requestCap : Nat := 1048576
+
+def stdoutCap : Nat := 4194304
+
+def stderrCap : Nat := 1048576
+
+def shownStdout : Nat := 10000
+
+def shownStderr : Nat := 4000
+
+def checkLimit : Duration := durationOf 60000000000
+
+def defaultLimit : Duration := durationOf 120000000000
+
+def two : Option (NonZero Int) := nonZero 2
+
+def billion : Option (NonZero Int) := nonZero 1000000000
+
+def refuse : (A : Type 0) -> FieldName -> Need -> Result Refusal A := fun (A : Type 0) (name : FieldName) (need : Need) => resErr Refusal A (inr (pair name need))
+
+def accept : (A : Type 0) -> A -> Result Refusal A := fun (A : Type 0) (a : A) => resOk Refusal A a
+
+def field : (A : Type 0) -> FieldName -> Result Refusal A -> (Json -> Result Refusal A) -> Json -> Result Refusal A := fun (A : Type 0) (name : FieldName) (absent : Result Refusal A) (read : Json -> Result Refusal A) (j : Json) => option absent read (jsonField j name)
+
+def required : (A : Type 0) -> FieldName -> (Json -> Result Refusal A) -> Json -> Result Refusal A := fun (A : Type 0) (name : FieldName) (read : Json -> Result Refusal A) (j : Json) => field A name (refuse A name "is required") read j
+
+def asText : (A : Type 0) -> FieldName -> (Text -> Result Refusal A) -> Json -> Result Refusal A := fun (A : Type 0) (name : FieldName) (read : Text -> Result Refusal A) (j : Json) => option (refuse A name "must be text") read (jsonAsText j)
+
+def absolutePath : Text -> Result Refusal FsPath := fun (t : Text) => boolIf (textStartsWith "/" t) (option (refuse FsPath "program" "must be a path of at most 1023 bytes with no NUL character") (accept FsPath) (fsPath (textToBytes t))) (refuse FsPath "program" "must be an absolute path")
+
+def programOf : Json -> Result Refusal FsPath := fun (j : Json) => required FsPath "program" (asText FsPath "program" absolutePath) j
+
+def isEntryName : Text -> Bool := fun (t : Text) => option false (fun (_ : Prod Unit (List Unit)) => true) (patMatchWhole (then (or letter (literal "_")) (zeroOrMore wordChar)) t)
+
+def entryName : Text -> Result Refusal EntryName := fun (t : Text) => boolIf (isEntryName t) (accept EntryName t) (refuse EntryName "entry" "must be an Errand name (letters, digits and _, no digit first)")
+
+def entryNameOf : Json -> Result Refusal EntryName := fun (j : Json) => field EntryName "entry" (accept EntryName "main") (asText EntryName "entry" entryName) j
+
+def argOf : Json -> Result Refusal Bytes := fun (j : Json) => option (refuse Bytes "args" "must be a list of text") (fun (t : Text) => option (accept Bytes (textToBytes t)) (fun (_ : Nat) => refuse Bytes "args" "must not contain a NUL character") (textFind "\u{0}" t)) (jsonAsText j)
+
+def argList : List Json -> Result Refusal (List Bytes) := fun (js : List Json) => fold (fun (j : Json) (rest : Result Refusal (List Bytes)) => resultBind Refusal Bytes (List Bytes) (argOf j) (fun (b : Bytes) => resultBind Refusal (List Bytes) (List Bytes) rest (fun (bs : List Bytes) => accept (List Bytes) (cons b bs)))) (accept (List Bytes) nil) js
+
+def argsOf : Json -> Result Refusal (List Bytes) := fun (j : Json) => field (List Bytes) "args" (accept (List Bytes) nil) (fun (v : Json) => option (refuse (List Bytes) "args" "must be a list of text") argList (jsonAsArray v)) j
+
+def stdinText : Json -> Result Refusal Bytes := fun (j : Json) => field Bytes "stdin" (accept Bytes b"") (asText Bytes "stdin" (fun (t : Text) => accept Bytes (textToBytes t))) j
+
+def badLimit : Result Refusal Duration := refuse Duration "timeout_seconds" "must be a whole number from 1 to 600"
+
+def wholeLimit : Int -> Result Refusal Duration := fun (n : Int) => boolIf (boolAnd (intLe 1 n) (intLe n 600)) (option badLimit (fun (nanos : Nat) => accept Duration (durationOfNanos nanos)) (intToNat (intMul n 1000000000))) badLimit
+
+def runLimitOf : Json -> Result Refusal Duration := fun (j : Json) => field Duration "timeout_seconds" (accept Duration defaultLimit) (fun (v : Json) => option badLimit wholeLimit (jsonAsInt v)) j
+
+def known : List FieldName -> FieldName -> Bool := fun (names : List FieldName) (name : FieldName) => fold (fun (n : FieldName) (acc : Bool) => boolOr acc (textEq n name)) false names
+
+def onlyFields : List FieldName -> Need -> Map Text Json -> Result Refusal Unit := fun (names : List FieldName) (need : Need) (m : Map Text Json) => mapFold (fun (name : Text) (_ : Json) (acc : Result Refusal Unit) => boolIf (known names name) acc (refuse Unit name need)) (accept Unit unit) m
+
+def inputOf : List FieldName -> Need -> Json -> Result Refusal Json := fun (names : List FieldName) (need : Need) (j : Json) => required Json "input" (fun (v : Json) => option (refuse Json "input" "must be a JSON object") (fun (m : Map Text Json) => resultBind Refusal Unit Json (onlyFields names need m) (fun (_ : Unit) => accept Json v)) (jsonAsObject v)) j
+
+def checkFields : List FieldName := cons "program" nil
+
+def runFields : List FieldName := cons "program" (cons "entry" (cons "args" (cons "stdin" (cons "timeout_seconds" nil))))
+
+def checkRequest : Json -> Result Refusal Request := fun (j : Json) => resultBind Refusal Json Request (inputOf checkFields "is not an input of check" j) (fun (v : Json) => resultBind Refusal FsPath Request (programOf v) (fun (p : FsPath) => accept Request (inl p)))
+
+def runRequest : Json -> Result Refusal Request := fun (j : Json) => resultBind Refusal Json Request (inputOf runFields "is not an input of run" j) (fun (v : Json) => resultBind Refusal FsPath Request (programOf v) (fun (p : FsPath) => resultBind Refusal EntryName Request (entryNameOf v) (fun (e : EntryName) => resultBind Refusal (List Bytes) Request (argsOf v) (fun (args : List Bytes) => resultBind Refusal Bytes Request (stdinText v) (fun (input : Bytes) => resultBind Refusal Duration Request (runLimitOf v) (fun (limit : Duration) => accept Request (inr (pair p (pair e (pair args (pair input limit)))))))))))
+
+def badTool : Result Refusal Request := refuse Request "tool" "must be \"check\" or \"run\""
+
+def toolRequest : Json -> Result Refusal Request := fun (j : Json) => required Request "tool" (fun (v : Json) => option badTool (fun (t : Text) => boolIf (textEq t "check") (checkRequest j) (boolIf (textEq t "run") (runRequest j) badTool)) (jsonAsText v)) j
+
+def parse : Text -> Result Refusal Request := fun (t : Text) => resultCase JsonErr Json (Result Refusal Request) (fun (e : JsonErr) => resErr Refusal Request (inl e)) (fun (j : Json) => option (refuse Request "request" "must be a JSON object") (fun (_ : Map Text Json) => toolRequest j) (jsonAsObject j)) (jsonParse t)
+
+def runArgs : RunRequest -> List Bytes := fun (r : RunRequest) => cons langc (cons b"run" (cons (fsPathBytes (first r)) (cons (textToBytes (first (second r))) (first (second (second r))))))
+
+def runInput : RunRequest -> Bytes := fun (r : RunRequest) => first (second (second (second r)))
+
+def runLimit : RunRequest -> Duration := fun (r : RunRequest) => second (second (second (second r)))
+
+def specOf : Request -> Option CmdSpec := fun (r : Request) => either (fun (p : CheckRequest) => cmdSpec (cons langc (cons b"check" (cons b"--json" (cons (fsPathBytes p) nil)))) checkLimit stdoutCap stderrCap) (fun (q : RunRequest) => cmdSpec (runArgs q) (runLimit q) stdoutCap stderrCap) r
+
+def inputBytes : Request -> Bytes := fun (r : Request) => either (fun (_ : CheckRequest) => b"") runInput r
+
+def limitOf : Request -> Duration := fun (r : Request) => either (fun (_ : CheckRequest) => checkLimit) runLimit r
+
+def join : List Bytes -> Bytes := fun (parts : List Bytes) => fold (fun (b acc : Bytes) => bytesConcat b acc) b"" parts
+
+def intBytes : Int -> Bytes := fun (n : Int) => textToBytes (intToText n)
+
+def natBytes : Nat -> Bytes := fun (n : Nat) => intBytes (natToInt n)
+
+def divBy : Option (NonZero Int) -> Int -> Int := fun (d : Option (NonZero Int)) (n : Int) => option 0 (fun (z : NonZero Int) => first (intDivMod n z)) d
+
+def lenOf : Bytes -> Int := fun (b : Bytes) => natToInt (bytesLen b)
+
+def part : Bytes -> Int -> Int -> Bytes := fun (b : Bytes) (lo hi : Int) => option b"" (fun (l : Nat) => option b"" (fun (h : Nat) => bytesSlice b l h) (intToNat hi)) (intToNat lo)
+
+def isMidChar : Bytes -> Bool := fun (c : Bytes) => boolAnd (boolNot (bytesLt c b"\x80")) (bytesLt c b"\xc0")
+
+-- A cut moves at most 3 bytes, so that it does not split a UTF-8 character.
+def charSteps : Nat := 3
+
+def moveCut : Bytes -> Int -> Int -> Int := fun (b : Bytes) (by cut : Int) => fold (fun (i : Int) => boolIf (isMidChar (part b i (intAdd i 1))) (intAdd i by) i) cut charSteps
+
+def endLine : Bytes -> Bytes := fun (b : Bytes) => boolIf (bytesEq (part b (intSub (lenOf b) 1) (lenOf b)) b"\n") b (bytesConcat b b"\n")
+
+def leaveOut : Bytes -> Int -> Int -> Bytes := fun (b : Bytes) (lo hi : Int) => join (cons (endLine (part b 0 lo)) (cons b"[" (cons (intBytes (intSub hi lo)) (cons b" bytes left out]\n" (cons (part b hi (lenOf b)) nil)))))
+
+def trim : Nat -> Bytes -> Bytes := fun (limit : Nat) (b : Bytes) => boolIf (intLe (lenOf b) (natToInt limit)) b (leaveOut b (moveCut b (intNeg 1) (divBy two (natToInt limit))) (moveCut b 1 (intSub (lenOf b) (divBy two (natToInt limit)))))
+
+def section : Bytes -> Nat -> Bytes -> Bytes := fun (title : Bytes) (limit : Nat) (b : Bytes) => boolIf (bytesEq b b"") b"" (bytesConcat title (endLine (trim limit b)))
+
+def streams : Bytes -> Bytes -> Bytes := fun (out err : Bytes) => bytesConcat (section b"--- stdout\n" shownStdout out) (section b"--- stderr\n" shownStderr err)
+
+def startFault : FsErr -> Bytes := fun (e : FsErr) => fold b"langc was not found" b"no permission to run langc" b"a part of the path of langc is not a folder" b"langc is a folder" b"langc gave the error file exists" b"langc gave the error folder not empty" b"no space is left on the disk" b"langc gave the error cross device" b"the path of langc is too long" b"an input or output error" b"the command and the environment are over a system limit" (fun (n : Nat) => bytesConcat b"langc gave system error " (natBytes n)) e
+
+-- procRun starts each process in a process group of its own and stops only that group. A program in Errand
+-- that is stopped leaves its own processes behind, and the runner cannot find them.
+def leftBehind : Bytes := b"note: processes that the program started may still be running\n"
+
+-- The over-cap arm does not name the stream, so the line gives the smaller cap, which is true for both.
+def report : Duration -> ProcResult -> Bytes := fun (limit : Duration) (r : ProcResult) => fold (fun (code : Nat) (out err : Bytes) => join (cons b"exit " (cons (natBytes code) (cons b"\n" (cons (streams out err) nil))))) (fun (sig : Nat) (out err : Bytes) => join (cons b"stopped by signal " (cons (natBytes sig) (cons b"\n" (cons leftBehind (cons (streams out err) nil)))))) (fun (e : FsErr) => join (cons b"not started: " (cons (startFault e) (cons b"\n" nil)))) (fun (out err : Bytes) => join (cons b"stopped: time limit of " (cons (intBytes (divBy billion (natToInt (durationNanos limit)))) (cons b" s\n" (cons leftBehind (cons (streams out err) nil)))))) (join (cons b"stopped: more than " (cons (natBytes stderrCap) (cons b" bytes of output\n" (cons leftBehind nil))))) r
+
+def jsonErrAt : JsonErr -> Nat := fun (e : JsonErr) => fold (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) e
+
+def refusalLine : Refusal -> Bytes := fun (r : Refusal) => textToBytes (either (fun (e : JsonErr) => "refused: the request is not valid JSON (character {intToText (natToInt (jsonErrAt e))})\n") (fun (f : Prod FieldName Need) => "refused: {first f} {second f}\n") r)
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def say : Bytes -> ExitCode -> Script ExitCode := fun (b : Bytes) (code : ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout b) (fun (r : Result StdioErr Unit) => scriptPure ExitCode (resultCase StdioErr Unit ExitCode (fun (_ : StdioErr) => exitCodeOf 1) (fun (_ : Unit) => code) r))
+
+def refused : Refusal -> Script ExitCode := fun (r : Refusal) => say (refusalLine r) (exitCodeOf 2)
+
+def perform : Request -> Script ExitCode := fun (r : Request) => option (refused (inr (pair "args" "must fit in a command of at most 65536 bytes"))) (fun (sp : CmdSpec) => scriptBind ProcResult ExitCode (procRun sp (inputBytes r)) (fun (o : ProcResult) => say (report (limitOf r) o) (exitCodeOf 0))) (specOf r)
+
+def answer : Bytes -> Script ExitCode := fun (raw : Bytes) => option (refused (inr (pair "request" "must be UTF-8 text"))) (fun (t : Text) => resultCase Refusal Request (Script ExitCode) refused perform (parse t)) (bytesToText raw)
+
+def main : Entry := entryOf 16777216 0 (scriptBind (Capped StdioErr Bytes) ExitCode (readStdin requestCap) (fun (r : Capped StdioErr Bytes) => fold answer (refused (inr (pair "request" "must be at most 1048576 bytes"))) (fun (_ : StdioErr) => refused (inr (pair "request" "could not be read"))) r)) onInt
+
+-- Laws.
+def ask : Text -> Text -> Text := fun (tool input : Text) => "\{\"tool\":\"{tool}\",\"input\":{input}}"
+
+def askRun : Text -> Text := fun (rest : Text) => ask "run" "\{\"program\":\"/a.lang\",{rest}}"
+
+def goodCases : List Text := cons (ask "check" "\{\"program\":\"/a.lang\"}") (cons (ask "run" "\{\"program\":\"/a.lang\"}") (cons (ask "run" "\{\"program\":\"/a b.lang\",\"entry\":\"_go2\",\"args\":[\"x y\",\"-n\",\"\\\"é\",\"\"],\"stdin\":\"in\",\"timeout_seconds\":600}") (cons (askRun "\"timeout_seconds\":1") nil)))
+
+def lawGoodRequests : Path (List (Result Refusal Request)) (map parse goodCases) (cons (resOk Refusal Request (inl (fsPathOf b"/a.lang"))) (cons (resOk Refusal Request (inr (pair (fsPathOf b"/a.lang") (pair "main" (pair nil (pair b"" (durationOf 120000000000))))))) (cons (resOk Refusal Request (inr (pair (fsPathOf b"/a b.lang") (pair "_go2" (pair (cons b"x y" (cons b"-n" (cons (textToBytes "\"é") (cons b"" nil)))) (pair b"in" (durationOf 600000000000))))))) (cons (resOk Refusal Request (inr (pair (fsPathOf b"/a.lang") (pair "main" (pair nil (pair b"" (durationOf 1000000000))))))) nil)))) := refl
+
+def shapeCases : List Text := cons "\{" (cons "[]" (cons "\{\"input\":\{}}" (cons "\{\"tool\":\"fmt\",\"input\":\{}}" (cons "\{\"tool\":\"check\"}" (cons (ask "check" "7") (cons (ask "check" "\{}") (cons (ask "check" "\{\"program\":7}") (cons (ask "check" "\{\"program\":\"a.lang\"}") (cons (ask "check" "\{\"program\":\"/a.lang\",\"entry\":\"main\"}") (cons (askRun "\"cwd\":\"/\"") nil))))))))))
+
+def lawRefusedShape : Path (List (Result Refusal Request)) (map parse shapeCases) (cons (resErr Refusal Request (inl (jsonTruncated 1))) (cons (refuse Request "request" "must be a JSON object") (cons (refuse Request "tool" "is required") (cons (refuse Request "tool" "must be \"check\" or \"run\"") (cons (refuse Request "input" "is required") (cons (refuse Request "input" "must be a JSON object") (cons (refuse Request "program" "is required") (cons (refuse Request "program" "must be text") (cons (refuse Request "program" "must be an absolute path") (cons (refuse Request "entry" "is not an input of check") (cons (refuse Request "cwd" "is not an input of run") nil))))))))))) := refl
+
+def valueCases : List Text := cons (askRun "\"entry\":\"--kit\"") (cons (askRun "\"entry\":\"\"") (cons (askRun "\"entry\":\"2go\"") (cons (askRun "\"entry\":1") (cons (askRun "\"args\":\"x\"") (cons (askRun "\"args\":[\"x\",1]") (cons (askRun "\"args\":[\"a\\u0000b\"]") (cons (askRun "\"stdin\":1") nil)))))))
+
+def lawRefusedValue : Path (List (Result Refusal Request)) (map parse valueCases) (cons (refuse Request "entry" "must be an Errand name (letters, digits and _, no digit first)") (cons (refuse Request "entry" "must be an Errand name (letters, digits and _, no digit first)") (cons (refuse Request "entry" "must be an Errand name (letters, digits and _, no digit first)") (cons (refuse Request "entry" "must be text") (cons (refuse Request "args" "must be a list of text") (cons (refuse Request "args" "must be a list of text") (cons (refuse Request "args" "must not contain a NUL character") (cons (refuse Request "stdin" "must be text") nil)))))))) := refl
+
+def limitCases : List Text := cons (askRun "\"timeout_seconds\":0") (cons (askRun "\"timeout_seconds\":601") (cons (askRun "\"timeout_seconds\":-1") (cons (askRun "\"timeout_seconds\":1.5") (cons (askRun "\"timeout_seconds\":\"5\"") nil))))
+
+def limitRefusal : Result Refusal Request := refuse Request "timeout_seconds" "must be a whole number from 1 to 600"
+
+def lawRefusedLimit : Path (List (Result Refusal Request)) (map parse limitCases) (cons limitRefusal (cons limitRefusal (cons limitRefusal (cons limitRefusal (cons limitRefusal nil))))) := refl
+
+def lawCommand : Path (Prod (Option CmdSpec) (Option CmdSpec)) (pair (specOf (inl (fsPathOf b"/a.lang"))) (specOf (inr (pair (fsPathOf b"/a.lang") (pair "go" (pair (cons b"-x" (cons b"a b" nil)) (pair b"in" (durationOf 5000000000)))))))) (pair (cmdSpec (cons b"/Users/oobi/.local/bin/langc" (cons b"check" (cons b"--json" (cons b"/a.lang" nil)))) (durationOf 60000000000) 4194304 1048576) (cmdSpec (cons b"/Users/oobi/.local/bin/langc" (cons b"run" (cons b"/a.lang" (cons b"go" (cons b"-x" (cons b"a b" nil)))))) (durationOf 5000000000) 4194304 1048576)) := refl
+
+def outcomes : List ProcResult := cons (procExited 0 b"" b"") (cons (procExited 3 b"out" b"err\n") (cons (procSignaled 9 b"part" b"") (cons (procTimedOut b"" b"late") (cons procOver (cons (procSpawnFailed fsNotFound) (cons (procSpawnFailed (fsOther 99)) nil))))))
+
+def lawReport : Path (List Bytes) (map (report (durationOf 7000000000)) outcomes) (cons b"exit 0\n" (cons b"exit 3\n--- stdout\nout\n--- stderr\nerr\n" (cons b"stopped by signal 9\nnote: processes that the program started may still be running\n--- stdout\npart\n" (cons b"stopped: time limit of 7 s\nnote: processes that the program started may still be running\n--- stderr\nlate\n" (cons b"stopped: more than 1048576 bytes of output\nnote: processes that the program started may still be running\n" (cons b"not started: langc was not found\n" (cons b"not started: langc gave system error 99\n" nil))))))) := refl
+
+def lawRefusalLine : Path (Prod Bytes Bytes) (pair (refusalLine (inl (jsonTruncated 1))) (refusalLine (inr (pair "program" "is required")))) (pair b"refused: the request is not valid JSON (character 1)\n" b"refused: program is required\n") := refl
+
+-- The last two: a character of 4 bytes at each cut, and bytes that are not UTF-8, where a cut stops after 3 bytes.
+def longStreams : List Bytes := cons b"12345678" (cons b"123456789" (cons b"123\n5678abcdEFGH" (cons (textToBytes "abcéwxyzéfgh") (cons (textToBytes "a😀xyz😀b") (cons b"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b" nil)))))
+
+def lawTrim : Path (List Bytes) (map (trim 8) longStreams) (cons b"12345678" (cons b"1234\n[1 bytes left out]\n6789" (cons b"123\n[8 bytes left out]\nEFGH" (cons b"abc\n[8 bytes left out]\nfgh" (cons b"a\n[11 bytes left out]\nb" (cons b"\x80\n[10 bytes left out]\n\x8b" nil)))))) := refl
+
+def lawMidChar : Path (List Bool) (map isMidChar (cons b"" (cons b"\x7f" (cons b"\x80" (cons b"\xbf" (cons b"\xc0" nil)))))) (cons false (cons false (cons true (cons true (cons false nil))))) := refl
+
+def letters : Int -> Bytes := fun (n : Int) => part (fold (fun (b : Bytes) => bytesConcat b b) b"a" 14) 0 n
+
+-- 10000 and 4000 bytes are shown whole; one byte more is cut in the middle.
+def lawShown : Path (List Bytes) (cons (streams (letters 10000) (letters 4000)) (cons (streams (letters 10001) (letters 4001)) nil)) (cons (join (cons b"--- stdout\n" (cons (letters 10000) (cons b"\n--- stderr\n" (cons (letters 4000) (cons b"\n" nil)))))) (cons (join (cons b"--- stdout\n" (cons (letters 5000) (cons b"\n[1 bytes left out]\n" (cons (letters 5000) (cons b"\n--- stderr\n" (cons (letters 2000) (cons b"\n[1 bytes left out]\n" (cons (letters 2000) (cons b"\n" nil)))))))))) nil)) := refl

@@ -1,0 +1,26 @@
+-- try.lang: sends one request to the runner, as the loader does, and prints the runner's stdout and exit code.
+-- langc run try.lang main JSON
+def Folder : Type 0 := Text
+
+def home : Folder := "/Users/oobi/Documents/langc-tool"
+
+def commandOf : Folder -> Option CmdSpec := fun (d : Folder) => cmdSpec (cons b"/Users/oobi/.local/bin/langc" (cons b"run" (cons (textToBytes "{d}/runner.lang") (cons b"main" nil)))) (durationOf 620000000000) 65536 65536
+
+def withEnd : Bytes -> Bytes -> Text -> Bytes := fun (out err : Bytes) (end : Text) => bytesConcat out (bytesConcat err (textToBytes "runner {end}\n"))
+
+def render : ProcResult -> Bytes := fun (r : ProcResult) => fold (fun (code : Nat) (out err : Bytes) => withEnd out err "exit {intToText (natToInt code)}") (fun (sig : Nat) (out err : Bytes) => withEnd out err "stopped by signal {intToText (natToInt sig)}") (fun (_ : FsErr) => b"runner not started\n") (fun (out err : Bytes) => withEnd out err "stopped: time limit") b"runner stopped: too much output\n" r
+
+def ask : Folder -> Bytes -> Script Bytes := fun (d : Folder) (request : Bytes) => option (scriptPure Bytes b"the folder does not give a valid command\n") (fun (sp : CmdSpec) => scriptBind ProcResult Bytes (procRun sp request) (fun (r : ProcResult) => scriptPure Bytes (render r))) (commandOf d)
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def say : Bytes -> ExitCode -> Script ExitCode := fun (b : Bytes) (code : ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout b) (fun (r : Result StdioErr Unit) => scriptPure ExitCode (resultCase StdioErr Unit ExitCode (fun (_ : StdioErr) => exitCodeOf 1) (fun (_ : Unit) => code) r))
+
+def main : Entry := entryOf 1048576 0 (scriptBind (List Bytes) ExitCode argv (fun (args : List Bytes) => option (say b"usage: langc run try.lang main JSON\n" (exitCodeOf 2)) (fun (json : Bytes) => scriptBind Bytes ExitCode (ask home json) (fun (b : Bytes) => say b (exitCodeOf 0))) (listGet args 0))) onInt
+
+-- Laws.
+def lawCommandOf : Path (Option CmdSpec) (commandOf "/f") (cmdSpec (cons b"/Users/oobi/.local/bin/langc" (cons b"run" (cons b"/f/runner.lang" (cons b"main" nil)))) (durationOf 620000000000) 65536 65536) := refl
+
+def results : List ProcResult := cons (procExited 2 b"refused: x\n" b"") (cons (procExited 0 b"" b"late\n") (cons (procSignaled 9 b"a\n" b"") (cons (procTimedOut b"" b"") (cons procOver (cons (procSpawnFailed fsNotFound) nil)))))
+
+def lawRender : Path (List Bytes) (map render results) (cons b"refused: x\nrunner exit 2\n" (cons b"late\nrunner exit 0\n" (cons b"a\nrunner stopped by signal 9\n" (cons b"runner stopped: time limit\n" (cons b"runner stopped: too much output\n" (cons b"runner not started\n" nil)))))) := refl

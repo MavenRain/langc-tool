@@ -1,0 +1,5 @@
+{
+  "name": "langc",
+  "version": "0.1.0",
+  "description": "Two tools, check and run, that start langc on an Errand program inside the session's sandbox."
+}

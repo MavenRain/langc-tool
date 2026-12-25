@@ -1,0 +1,72 @@
+-- gate.lang: runs every check of langc-tool and prints one line per step. Exit 0 only if every step passed.
+-- langc run gate.lang main [FOLDER]
+def Folder : Type 0 := Text
+
+def StepName : Type 0 := Text
+
+def Step : Type 0 := Prod StepName (List Bytes)
+
+def Reason : Type 0 := Text
+
+def home : Folder := "/Users/oobi/Documents/langc-tool"
+
+def langc : Bytes := b"/Users/oobi/.local/bin/langc"
+
+def claude : Bytes := b"/Users/oobi/.local/bin/claude"
+
+def linesOf : Text -> List Text := fun (t : Text) => filter (fun (s : Text) => boolNot (textEq s "")) (textSplit "\n" t)
+
+def checkStep : Folder -> Text -> Step := fun (d : Folder) (file : Text) => pair "langc check {textJoin "" (textSplit "{d}/" file)}" (cons langc (cons b"check" (cons (textToBytes file) nil)))
+
+def pluginStep : Folder -> Text -> Step := fun (d : Folder) (verb : Text) => pair "claude plugin {verb}" (cons claude (cons b"plugin" (cons (textToBytes verb) (cons (textToBytes d) nil))))
+
+def testStep : Folder -> Step := fun (d : Folder) => pair "langc run runner_test.lang" (cons langc (cons b"run" (cons (textToBytes "{d}/runner_test.lang") (cons b"main" (cons (textToBytes d) nil)))))
+
+-- FOUND is the list of .lang files, one on each line.
+def stepsOf : Folder -> Text -> List Step := fun (d : Folder) (found : Text) => listAppend (map (checkStep d) (linesOf found)) (cons (testStep d) (cons (pluginStep d "validate") (cons (pluginStep d "test") nil)))
+
+def lastLine : Bytes -> Text := fun (b : Bytes) => fold (fun (line later : Text) => boolIf (textEq later "") line later) "" (linesOf (option "" (fun (t : Text) => t) (bytesToText b)))
+
+-- The last line of stderr, or of stdout if stderr is empty.
+def why : Bytes -> Bytes -> Text := fun (out err : Bytes) => (fun (e : Text) => boolIf (textEq e "") (lastLine out) e) (lastLine err)
+
+def passed : Option Reason := none
+
+-- None: the step passed.
+def reasonOf : ProcResult -> Option Reason := fun (r : ProcResult) => fold (fun (code : Nat) (out err : Bytes) => boolIf (intEq (natToInt code) 0) passed (some "exit {intToText (natToInt code)}: {why out err}")) (fun (sig : Nat) (_ _ : Bytes) => some "stopped by signal {intToText (natToInt sig)}") (fun (_ : FsErr) => some "not started") (fun (_ _ : Bytes) => some "time limit") (some "too much output") r
+
+def lineOf : StepName -> Option Reason -> Text := fun (name : StepName) (r : Option Reason) => option "ok   {name}\n" (fun (reason : Reason) => "FAIL {name}: {reason}\n") r
+
+def exitOf : Bool -> ExitCode := fun (allPassed : Bool) => boolIf allPassed (exitCodeOf 0) (exitCodeOf 1)
+
+def put : Text -> Script Unit := fun (t : Text) => scriptBind (Result StdioErr Unit) Unit (writeStdout (textToBytes t)) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+def start : List Bytes -> Script ProcResult := fun (command : List Bytes) => option (scriptPure ProcResult (procSpawnFailed fsNotFound)) (fun (sp : CmdSpec) => procRun sp b"") (cmdSpec command (durationOf 150000000000) 262144 262144)
+
+def tell : StepName -> Option Reason -> Script Bool := fun (name : StepName) (r : Option Reason) => scriptBind Unit Bool (put (lineOf name r)) (fun (_ : Unit) => scriptPure Bool (option true (fun (_ : Reason) => false) r))
+
+def runStep : Step -> Script Bool := fun (s : Step) => scriptBind ProcResult Bool (start (second s)) (fun (r : ProcResult) => tell (first s) (reasonOf r))
+
+-- Each step runs, also after a step that failed.
+def runSteps : List Step -> Script Bool := fun (steps : List Step) => fold (fun (s : Step) (rest : Script Bool) => scriptBind Bool Bool (runStep s) (fun (ok : Bool) => scriptBind Bool Bool rest (fun (others : Bool) => scriptPure Bool (boolAnd ok others)))) (scriptPure Bool true) steps
+
+def outText : ProcResult -> Text := fun (r : ProcResult) => fold (fun (_ : Nat) (out _ : Bytes) => option "" (fun (t : Text) => t) (bytesToText out)) (fun (_ : Nat) (_ _ : Bytes) => "") (fun (_ : FsErr) => "") (fun (_ _ : Bytes) => "") "" r
+
+def gate : Folder -> Script Bool := fun (d : Folder) => scriptBind ProcResult Bool (start (cons b"/usr/bin/find" (cons b"-s" (cons (textToBytes d) (cons b"-type" (cons b"f" (cons b"-name" (cons b"*.lang" nil)))))))) (fun (r : ProcResult) => scriptBind Bool Bool (tell "find the programs" (reasonOf r)) (fun (ok : Bool) => scriptBind Bool Bool (runSteps (stepsOf d (outText r))) (fun (others : Bool) => scriptPure Bool (boolAnd ok others))))
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def folderOf : List Bytes -> Folder := fun (args : List Bytes) => option home (fun (b : Bytes) => option "not UTF-8" (fun (t : Text) => t) (bytesToText b)) (listGet args 0)
+
+def main : Entry := entryOf 33554432 0 (scriptBind (List Bytes) ExitCode argv (fun (args : List Bytes) => scriptBind Bool ExitCode (gate (folderOf args)) (fun (ok : Bool) => scriptPure ExitCode (exitOf ok)))) onInt
+
+-- Laws.
+def lawSteps : Path (List Step) (stepsOf "/f" "/f/a.lang\n/f/fixtures/b.lang\n") (cons (pair "langc check a.lang" (cons b"/Users/oobi/.local/bin/langc" (cons b"check" (cons b"/f/a.lang" nil)))) (cons (pair "langc check fixtures/b.lang" (cons b"/Users/oobi/.local/bin/langc" (cons b"check" (cons b"/f/fixtures/b.lang" nil)))) (cons (pair "langc run runner_test.lang" (cons b"/Users/oobi/.local/bin/langc" (cons b"run" (cons b"/f/runner_test.lang" (cons b"main" (cons b"/f" nil)))))) (cons (pair "claude plugin validate" (cons b"/Users/oobi/.local/bin/claude" (cons b"plugin" (cons b"validate" (cons b"/f" nil))))) (cons (pair "claude plugin test" (cons b"/Users/oobi/.local/bin/claude" (cons b"plugin" (cons b"test" (cons b"/f" nil))))) nil))))) := refl
+
+def results : List ProcResult := cons (procExited 0 b"x" b"y") (cons (procExited 1 b"" b"langc: bad\n") (cons (procExited 1 b"a\n1 failed\n\n" b"") (cons (procSignaled 9 b"" b"") (cons (procTimedOut b"" b"") (cons procOver (cons (procSpawnFailed fsNotFound) nil))))))
+
+def lawReason : Path (List (Option Reason)) (map reasonOf results) (cons none (cons (some "exit 1: langc: bad") (cons (some "exit 1: 1 failed") (cons (some "stopped by signal 9") (cons (some "time limit") (cons (some "too much output") (cons (some "not started") nil))))))) := refl
+
+def lawLine : Path (Prod Text Text) (pair (lineOf "a" none) (lineOf "b" (some "exit 1"))) (pair "ok   a\n" "FAIL b: exit 1\n") := refl
+
+def lawExit : Path (List ExitCode) (cons (exitOf true) (cons (exitOf false) nil)) (cons (exitCodeOf 0) (cons (exitCodeOf 1) nil)) := refl

@@ -1,0 +1,76 @@
+-- runner_test.lang: black-box tests of runner.lang through its real stdin, stdout and exit code.
+-- langc run runner_test.lang main [FOLDER]
+import "try.lang" (Folder, home, ask)
+
+-- The whole text, or its start and a later part.
+def Want : Type 0 := Sum Text (Prod Text Text)
+
+def CaseName : Type 0 := Text
+
+-- Name, request, wanted text.
+def Case : Type 0 := Prod CaseName (Prod Text Want)
+
+-- Passed, failed.
+def TestTally : Type 0 := Prod Int Int
+
+-- The text after its first bytes, as many as START has.
+def restAfter : Text -> Text -> Text := fun (start seen : Text) => option "" (fun (t : Text) => t) (bytesToText (bytesSlice (textToBytes seen) (bytesLen (textToBytes start)) (bytesLen (textToBytes seen))))
+
+def meets : Text -> Want -> Bool := fun (seen : Text) (w : Want) => either (fun (t : Text) => textEq seen t) (fun (p : Prod Text Text) => boolAnd (textStartsWith (first p) seen) (option false (fun (_ : Nat) => true) (textFind (second p) (restAfter (first p) seen)))) w
+
+def lineOf : CaseName -> Bool -> Text -> Text := fun (name : CaseName) (passed : Bool) (seen : Text) => boolIf passed "ok   {name}\n" "FAIL {name}, got:\n{seen}\n"
+
+def endOf : TestTally -> Prod Text ExitCode := fun (t : TestTally) => pair "{intToText (first t)} passed, {intToText (second t)} failed\n" (boolIf (boolAnd (intEq (second t) 0) (intLe 1 (first t))) (exitCodeOf 0) (exitCodeOf 1))
+
+def count : Bool -> TestTally -> TestTally := fun (passed : Bool) (t : TestTally) => boolIf passed (pair (intAdd (first t) 1) (second t)) (pair (first t) (intAdd (second t) 1))
+
+-- A request for FILE in the folder. MORE is the rest of the input, from its first comma on.
+def request : Text -> Folder -> Text -> Text -> Text := fun (tool : Text) (d : Folder) (file more : Text) => "\{\"tool\":\"{tool}\",\"input\":\{\"program\":\"{d}/{file}\"{more}}}"
+
+def whole : Text -> Want := fun (t : Text) => inl t
+
+def around : Text -> Text -> Want := fun (start later : Text) => inr (pair start later)
+
+def runCase : Folder -> CaseName -> Text -> Want -> Case := fun (d : Folder) (name : CaseName) (more : Text) (w : Want) => pair name (pair (request "run" d "fixtures/good.lang" more) w)
+
+def entry : Text -> Text := fun (name : Text) => ",\"entry\":\"{name}\""
+
+def limitRefusal : Want := whole "refused: timeout_seconds must be a whole number from 1 to 600\nrunner exit 2\n"
+
+def checkCases : Folder -> List Case := fun (d : Folder) => cons (pair "check accepts" (pair (request "check" d "fixtures/good.lang" "") (around "exit 0\n--- stdout\n\{\"schema\":\"errand-check-v1\",\"ok\":true," "\nrunner exit 0\n"))) (cons (pair "check refuses a false law" (pair (request "check" d "fixtures/refused.txt" "") (around "exit 1\n--- stdout\n\{\"schema\":\"errand-check-v1\",\"ok\":false," "\n--- stderr\nlangc: PATH_END"))) (cons (pair "check of a missing file" (pair (request "check" d "fixtures/none.lang" "") (around "exit 2\n--- stdout\n\{\"schema\":\"errand-check-v1\",\"ok\":false," "\nrunner exit 0\n"))) nil))
+
+def runCases : Folder -> Text -> List Case := fun (d : Folder) (cwd : Text) => cons (runCase d "run main" "" (whole "exit 0\n--- stdout\nhello\nrunner exit 0\n")) (cons (runCase d "entry, exit code, both streams" (entry "three") (whole "exit 3\n--- stdout\nout\n--- stderr\nerr\nrunner exit 0\n")) (cons (runCase d "args unchanged" ",\"entry\":\"showArgs\",\"args\":[\"a b\",\"-n\",\"--json\",\"\",\"$(id); 'q' \\\"r\\\" \\\\\",\"é\"]" (whole "exit 0\n--- stdout\n[a b]\n[-n]\n[--json]\n[]\n[$(id); 'q' \"r\" \\]\n[é]\nrunner exit 0\n")) (cons (runCase d "stdin" ",\"entry\":\"echo\",\"stdin\":\"line 1\\nline 2\"" (whole "exit 0\n--- stdout\nline 1\nline 2\nrunner exit 0\n")) (cons (runCase d "long output is cut" (entry "long") (around "exit 0\n--- stdout\naaaa" "a\n[6384 bytes left out]\nb")) (cons (runCase d "output over the cap" (entry "tooMuch") (whole "stopped: more than 1048576 bytes of output\nnote: processes that the program started may still be running\nrunner exit 0\n")) (cons (runCase d "time limit" ",\"entry\":\"slow\",\"timeout_seconds\":2" (whole "stopped: time limit of 2 s\nnote: processes that the program started may still be running\n--- stdout\nstart\nrunner exit 0\n")) (cons (runCase d "working directory" (entry "where") (whole "exit 0\n--- stdout\n{cwd}runner exit 0\n")) (cons (runCase d "missing entry" (entry "nope") (around "exit " "--- stderr\nlangc: ")) (cons (pair "run of a refused program" (pair (request "run" d "fixtures/refused.txt" "") (around "exit 126\n--- stderr\nlangc: PATH_END" "\nrunner exit 0\n"))) nil)))))))))
+
+def refusedCases : Folder -> List Case := fun (d : Folder) => cons (pair "refused: relative path" (pair "\{\"tool\":\"run\",\"input\":\{\"program\":\"a.lang\"}}" (whole "refused: program must be an absolute path\nrunner exit 2\n"))) (cons (runCase d "refused: entry that looks like an option" (entry "--kit") (whole "refused: entry must be an Errand name (letters, digits and _, no digit first)\nrunner exit 2\n")) (cons (runCase d "refused: limit 0" ",\"timeout_seconds\":0" limitRefusal) (cons (runCase d "refused: limit 601" ",\"timeout_seconds\":601" limitRefusal) (cons (runCase d "refused: unknown input" ",\"cwd\":\"/\"" (whole "refused: cwd is not an input of run\nrunner exit 2\n")) (cons (pair "refused: not JSON" (pair "\{" (whole "refused: the request is not valid JSON (character 1)\nrunner exit 2\n"))) nil)))))
+
+def textOr : Text -> Bytes -> Text := fun (other : Text) (b : Bytes) => option other (fun (t : Text) => t) (bytesToText b)
+
+def put : Text -> Script Unit := fun (t : Text) => scriptBind (Result StdioErr Unit) Unit (writeStdout (textToBytes t)) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+def runOne : Folder -> Case -> Script Bool := fun (d : Folder) (c : Case) => scriptBind Bytes Bool (ask d (textToBytes (first (second c)))) (fun (b : Bytes) => (fun (seen : Text) => (fun (passed : Bool) => scriptBind Unit Bool (put (lineOf (first c) passed seen)) (fun (_ : Unit) => scriptPure Bool passed)) (meets seen (second (second c)))) (textOr "the result is not UTF-8 text" b))
+
+def runAll : Folder -> List Case -> Script TestTally := fun (d : Folder) (cases : List Case) => fold (fun (c : Case) (rest : Script TestTally) => scriptBind Bool TestTally (runOne d c) (fun (passed : Bool) => scriptBind TestTally TestTally rest (fun (t : TestTally) => scriptPure TestTally (count passed t)))) (scriptPure TestTally (pair 0 0)) cases
+
+def outOf : ProcResult -> Bytes := fun (r : ProcResult) => fold (fun (_ : Nat) (out _ : Bytes) => out) (fun (_ : Nat) (_ _ : Bytes) => b"") (fun (_ : FsErr) => b"") (fun (_ _ : Bytes) => b"") b"" r
+
+-- The working directory of this test, with its line end. The program must see the same one.
+def workingDirectory : Script Text := option (scriptPure Text "") (fun (sp : CmdSpec) => scriptBind ProcResult Text (procRun sp b"") (fun (r : ProcResult) => scriptPure Text (textOr "" (outOf r)))) (cmdSpec (cons b"/bin/pwd" nil) (durationOf 5000000000) 4096 4096)
+
+def finish : TestTally -> Script ExitCode := fun (t : TestTally) => scriptBind Unit ExitCode (put (first (endOf t))) (fun (_ : Unit) => scriptPure ExitCode (second (endOf t)))
+
+def testFolder : Folder -> Script ExitCode := fun (d : Folder) => scriptBind Text ExitCode workingDirectory (fun (cwd : Text) => scriptBind TestTally ExitCode (runAll d (listAppend (checkCases d) (listAppend (runCases d cwd) (refusedCases d)))) finish)
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def main : Entry := entryOf 16777216 0 (scriptBind (List Bytes) ExitCode argv (fun (args : List Bytes) => testFolder (option home (textOr "not UTF-8") (listGet args 0)))) onInt
+
+-- Laws.
+def wants : List Want := cons (inl "exit 0\nabc") (cons (inl "exit 0\n") (cons (inr (pair "exit 0" "bc")) (cons (inr (pair "exit 0" "x")) (cons (inr (pair "xit" "bc")) nil))))
+
+def lawMeets : Path (List Bool) (map (meets "exit 0\nabc") wants) (cons true (cons false (cons true (cons false (cons false nil))))) := refl
+
+def lawLine : Path (Prod Text Text) (pair (lineOf "a" true "x") (lineOf "b" false "x\n")) (pair "ok   a\n" "FAIL b, got:\nx\n\n") := refl
+
+def tallies : List TestTally := cons (pair 2 0) (cons (pair 2 1) (cons (pair 0 0) nil))
+
+def lawEnd : Path (List (Prod Text ExitCode)) (map endOf tallies) (cons (pair "2 passed, 0 failed\n" (exitCodeOf 0)) (cons (pair "2 passed, 1 failed\n" (exitCodeOf 1)) (cons (pair "0 passed, 0 failed\n" (exitCodeOf 1)) nil))) := refl

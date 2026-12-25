@@ -1,0 +1,2 @@
+-- langc must refuse this program. The name does not end in .lang, so that gate.lang does not check it.
+def lawWrong : Path Int (intAdd 1 1) 3 := refl
