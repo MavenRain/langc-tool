@@ -122,13 +122,22 @@ test('a signal gives its name', async ($, on) => {
 
 test('a rejected spawn is an error, and nothing is started again', async ($, on) => {
   const requests: ProcessSpawnRequest[] = []
-  // Beneath this hook the kit has no engine, so the first pull rejects.
+  // The kit has no engine beneath this hook. Record its rejection without depending on the kit's wording.
+  let reason = ''
   on('process.spawn', async function* (_, e, next) {
     requests.push(e)
-
-    return yield* next(e)
+    try {
+      return yield* next(e)
+    } catch (error) {
+      if (error instanceof Error) reason = error.message
+      throw error
+    }
   })
 
-  expect((await $.tool.run(RUN)).deny).toStartWith('The program did not start, or it was cut off part way: ')
+  const { deny } = await $.tool.run(RUN)
+  expect(reason).toMatch(/^\S/)
+  expect(deny).toBe(
+    `The langc runner did not start, or it was cut off part way. If the program had started, it may still be running: ${reason}`,
+  )
   expect(requests.map(({ sandbox }) => sandbox)).toEqual([true])
 })

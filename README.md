@@ -24,10 +24,15 @@ If the sandbox is off or not available, the tools give an error and start nothin
 
 Line 1 is the status: `exit N`, `stopped: time limit of N s`, `stopped by signal N`, `stopped: more than N bytes of output`, `not started: REASON` or `refused: REASON`. Then come `--- stdout` and `--- stderr`, each only if it is not empty.
 
+If the runner itself fails, the result is an error with one of these texts:
+
+- `The langc runner exited with code N.` or `The langc runner was stopped by SIGNAL.` The last 2,000 characters of its stderr come after this line.
+- `The langc runner did not start, or it was cut off part way. If the program had started, it may still be running: REASON`
+
 ## Processes that go on
 
 - After a time limit, a signal or too much output, the program is stopped, but processes that it started can go on and can change files. The result says so in line 2. The runner cannot stop them, because `langc` gives each process a group of its own.
-- After a cancel, the same is true. If the runner gets SIGKILL, the program itself also goes on. We do not know which signal Claude Code sends.
+- After a cancel, the same is true. In a live test, Esc stopped the program. If the runner gets SIGKILL, the program itself also goes on. We do not know which signal Claude Code sends.
 
 ## Limits
 
@@ -42,6 +47,8 @@ Line 1 is the status: `exit N`, `stopped: time limit of N s`, `stopped by signal
 - `langc run /Users/oobi/Documents/langc-tool/try.lang main JSON` sends one request to the runner, as the loader does.
 - `langc run /Users/oobi/Documents/langc-tool/probe.lang main` shows the working directory, the names of the environment variables and some folders that the process can write. Run it through Bash and through the tool, and compare. It does not test the network.
 
-Tried by hand in a live session on 2026-12-25: a check that passes, a check that is refused, a run, a run of a refused program (exit 126), and `probe.lang` through Bash and through the tool. The working directory, `TMPDIR` and the folders were the same. The runner adds about 0.1 s to a call.
+Tried by hand in a live session on 2026-12-25: a check that passes, a check that is refused, a run, a run of a refused program (exit 126), and `probe.lang` through Bash and through the tool. The working directory and the folders were the same. `TMPDIR` was the same too, but its value was compared by hand, because `probe.lang` prints only the names of the variables. The runner adds about 0.1 s to a call.
 
-Not tested: a cancel. The plugin test kit gives no abort to a hook on `process.spawn`, so no test here can show it. The plugin documentation says that a cancel kills the runner.
+A cancel was also tried by hand on 2026-12-25, one time: Esc during a run of a program that adds 5 bytes to a file about once a second, up to 150 bytes. The file stopped at 100 bytes and had the same size 4 s later, so the program had stopped. The plugin test kit gives no abort to a hook on `process.spawn`, so no test here can show a cancel.
+
+Not tested: a cancel in a subagent, and a cancel of a program that has started other processes.

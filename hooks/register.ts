@@ -25,7 +25,9 @@ const serve = async ($: EngineInterface, e: ToolCallInput): Promise<ToolCallResu
     // The runner writes only when it ends, so a failed start and a run that was cut off look the same here.
     const why = error instanceof Error ? error.message : String(error)
 
-    return { deny: `The program did not start, or it was cut off part way: ${why}` }
+    return {
+      deny: `The langc runner did not start, or it was cut off part way. If the program had started, it may still be running: ${why}`,
+    }
   }
 }
 

@@ -52,7 +52,13 @@ def runSteps : List Step -> Script Bool := fun (steps : List Step) => fold (fun 
 
 def outText : ProcResult -> Text := fun (r : ProcResult) => fold (fun (_ : Nat) (out _ : Bytes) => option "" (fun (t : Text) => t) (bytesToText out)) (fun (_ : Nat) (_ _ : Bytes) => "") (fun (_ : FsErr) => "") (fun (_ _ : Bytes) => "") "" r
 
-def gate : Folder -> Script Bool := fun (d : Folder) => scriptBind ProcResult Bool (start (cons b"/usr/bin/find" (cons b"-s" (cons (textToBytes d) (cons b"-type" (cons b"f" (cons b"-name" (cons b"*.lang" nil)))))))) (fun (r : ProcResult) => scriptBind Bool Bool (tell "find the programs" (reasonOf r)) (fun (ok : Bool) => scriptBind Bool Bool (runSteps (stepsOf d (outText r))) (fun (others : Bool) => scriptPure Bool (boolAnd ok others))))
+-- -H: FOLDER can be a symbolic link.
+def findStep : Folder -> Step := fun (d : Folder) => pair "find the programs" (cons b"/usr/bin/find" (cons b"-H" (cons b"-s" (cons (textToBytes d) (cons b"-type" (cons b"f" (cons b"-name" (cons b"*.lang" nil))))))))
+
+-- With no programs, no check would run. Thus an empty list is a failure.
+def foundReason : ProcResult -> Option Reason := fun (r : ProcResult) => option (fold (fun (_ : Text) (_ : Option Reason) => passed) (some "no .lang files") (linesOf (outText r))) (fun (reason : Reason) => some reason) (reasonOf r)
+
+def gate : Folder -> Script Bool := fun (d : Folder) => scriptBind ProcResult Bool (start (second (findStep d))) (fun (r : ProcResult) => scriptBind Bool Bool (tell (first (findStep d)) (foundReason r)) (fun (ok : Bool) => scriptBind Bool Bool (runSteps (stepsOf d (outText r))) (fun (others : Bool) => scriptPure Bool (boolAnd ok others))))
 
 def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
 
@@ -70,3 +76,7 @@ def lawReason : Path (List (Option Reason)) (map reasonOf results) (cons none (c
 def lawLine : Path (Prod Text Text) (pair (lineOf "a" none) (lineOf "b" (some "exit 1"))) (pair "ok   a\n" "FAIL b: exit 1\n") := refl
 
 def lawExit : Path (List ExitCode) (cons (exitOf true) (cons (exitOf false) nil)) (cons (exitCodeOf 0) (cons (exitCodeOf 1) nil)) := refl
+
+def finds : List ProcResult := cons (procExited 0 b"/f/a.lang\n" b"") (cons (procExited 0 b"" b"") (cons (procExited 1 b"/f/a.lang\n" b"find: bad\n") nil))
+
+def lawFind : Path (Prod Step (List (Option Reason))) (pair (findStep "/f") (map foundReason finds)) (pair (pair "find the programs" (cons b"/usr/bin/find" (cons b"-H" (cons b"-s" (cons b"/f" (cons b"-type" (cons b"f" (cons b"-name" (cons b"*.lang" nil))))))))) (cons none (cons (some "no .lang files") (cons (some "exit 1: find: bad") nil)))) := refl
