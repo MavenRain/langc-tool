@@ -52,3 +52,7 @@ Tried by hand in a live session on 2026-12-25: a check that passes, a check that
 A cancel was also tried by hand on 2026-12-25, one time: Esc during a run of a program that adds 5 bytes to a file about once a second, up to 150 bytes. The file stopped at 100 bytes and had the same size 4 s later, so the program had stopped. The plugin test kit gives no abort to a hook on `process.spawn`, so no test here can show a cancel.
 
 Not tested: a cancel in a subagent, and a cancel of a program that has started other processes.
+
+## License
+
+MIT OR Apache-2.0.
