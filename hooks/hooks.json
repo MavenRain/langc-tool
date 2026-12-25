@@ -1,3 +1,17 @@
 {
-  "modules": ["./register.ts"]
+  "modules": ["./register.ts"],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/oobi/.claude/hooks/bash-tool-first-guard langc claude-code-guide",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
 }
